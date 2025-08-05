@@ -1,0 +1,122 @@
+name: Build and Release CalendarBuddy EXE
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    env:
+      GH_APP_ID:               ${{ secrets.GH_APP_ID }}
+      GH_APP_INSTALLATION_ID:  ${{ secrets.GH_APP_INSTALLATION_ID }}
+      GH_APP_PRIVATE_KEY:      ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v4
+        with:
+          python-version: 3.13
+
+      - name: Install JWT deps
+        run: pip install PyJWT[crypto] cryptography requests
+
+      # ── Generate a JWT using PowerShell + Python ──
+      - name: Generate GitHub App JWT
+        id: gen_jwt
+        shell: pwsh
+        run: |
+          # Compose a single-line Python command (semicolon-separated)
+          $jwt = & python -c "import jwt,os,time;payload={'iat':int(time.time()),'exp':int(time.time())+600,'iss':int(os.environ['GH_APP_ID'])};print(jwt.encode(payload,os.environ['GH_APP_PRIVATE_KEY'],algorithm='RS256'))"
+          # Write it out for downstream steps
+          "jwt=$jwt" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      # ── Exchange the JWT for an installation token ──
+      - name: Exchange for installation token
+        id: get_install
+        shell: pwsh
+        run: |
+          # Grab the JWT that was output by the previous step
+          $jwt = '${{ steps.gen_jwt.outputs.jwt }}'
+
+          # Build a proper hashtable of headers
+          $headers = @{
+            Authorization = "Bearer $jwt"
+            Accept        = "application/vnd.github+json"
+          }
+
+          # POST to exchange the JWT for an install token
+          $resp = Invoke-RestMethod `
+            -Method Post `
+            -Uri "https://api.github.com/app/installations/$env:GH_APP_INSTALLATION_ID/access_tokens" `
+            -Headers $headers
+
+          # Expose the token to the next steps
+          "install_token=$($resp.token)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Extract version
+        id: extract_version
+        shell: pwsh
+        run: |
+          $txt = Get-Content -Raw -Encoding UTF8 calendarbuddy.py
+          if ($txt -match '(?m)^\s*__version__\s*=\s*["'']([^"'']+)["'']') {
+            "VERSION=$($matches[1])" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            throw "Version not found"
+          }
+
+      - name: Build CalendarBuddy.exe
+        run: pyinstaller CalendarBuddy.spec
+        env:
+          GITHUB_TOKEN: ${{ steps.get_install.outputs.install_token }}
+
+      - name: Build Updater.exe
+        run: pyinstaller updater.spec
+        env:
+          GITHUB_TOKEN: ${{ steps.get_install.outputs.install_token }}
+
+      - name: Create & push git tag
+        shell: pwsh
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git fetch --tags
+
+          $tag = "v$env:VERSION"
+          if (-not (git tag -l $tag)) {
+            Write-Host "Creating tag $tag"
+            git tag -a $tag -m "Release $tag"
+            git push origin $tag
+          }
+          else {
+            Write-Host "Tag $tag already exists, skipping"
+          }
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: Release v${{ env.VERSION }}
+          body: Automated release of CalendarBuddy.exe & updater.exe
+        env:
+          GITHUB_TOKEN: ${{ steps.get_install.outputs.install_token }}
+
+      - name: Upload EXEs to release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: v${{ env.VERSION }}
+          files: dist/CalendarBuddy.exe, dist/updater.exe
+        env:
+          GITHUB_TOKEN: ${{ steps.get_install.outputs.install_token }}
